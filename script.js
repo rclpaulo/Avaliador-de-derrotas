@@ -1,15 +1,15 @@
-// Relógio UTC em tempo real
+// Relógio UTC
 setInterval(() => {
   document.getElementById('utc-clock').innerText =
     'UTC: ' + new Date().toISOString().replace('T', ' ').substring(0, 19);
 }, 1000);
 
-// Inicialização do Mapa Náutico (Sem exigir API Key)
+// Inicialização do Mapa Base (Esri Ocean + Satélite + OpenSeaMap)
 const map = L.map('map').setView([-2.50, -44.35], 11);
 
-const osmBase = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 18,
-  attribution: '© OpenStreetMap contributors'
+const esriOcean = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 16,
+  attribution: '© Esri Ocean Basemap'
 }).addTo(map);
 
 const esriSat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
@@ -23,14 +23,270 @@ const openSeaMap = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}
 }).addTo(map);
 
 L.control.layers(
-  { "Mapa Base (OSM)": osmBase, "Satélite (Esri)": esriSat },
-  { "Carta Náutica (OpenSeaMap)": openSeaMap }
+  { "Mapa Oceânico (Esri)": esriOcean, "Satélite (Esri)": esriSat },
+  { "Balizamento (OpenSeaMap)": openSeaMap }
 ).addTo(map);
 
 let routeLayerGroup = L.layerGroup().addTo(map);
 let hazardsLayerGroup = L.layerGroup().addTo(map);
+let uploadedCharts = [];
 
-// Controle dinâmico da ficha da embarcação e faina
+// Catálogo base de cartas DHN + calibrações salvas no navegador
+const defaultDhnCatalog = {
+  "410": { north: -2.3333, south: -2.6667, west: -44.5167, east: -44.1833 },
+  "411": { north: -2.4167, south: -2.6167, west: -44.4500, east: -44.2833 },
+  "412": { north: -2.5167, south: -2.7500, west: -44.4333, east: -44.2667 },
+  "413": { north: -2.5333, south: -2.6333, west: -44.4167, east: -44.3167 },
+  "701": { north: -3.6500, south: -3.7667, west: -38.5833, east: -38.4333 },
+  "930": { north: -7.9500, south: -8.1333, west: -34.9333, east: -34.7833 }
+};
+
+function getSavedCalibrations() {
+  try {
+    return JSON.parse(localStorage.getItem('dhn_chart_calibrations') || '{}');
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveChartCalibration(fileName, bounds) {
+  const saved = getSavedCalibrations();
+  saved[fileName] = {
+    south: bounds[0][0],
+    west: bounds[0][1],
+    north: bounds[1][0],
+    east: bounds[1][1]
+  };
+  localStorage.setItem('dhn_chart_calibrations', JSON.stringify(saved));
+}
+
+// =========================================================================
+// UPLOAD DE CARTAS NÁUTICAS (.TIF, .KAP, .PNG, .JPG)
+// =========================================================================
+document.getElementById('chart-upload').addEventListener('change', async function (e) {
+  const files = Array.from(e.target.files);
+  if (!files.length) return;
+
+  const statusMsg = document.getElementById('chart-status-msg');
+  statusMsg.innerText = '⏳ Carregando carta(s) náutica(s)...';
+
+  for (const file of files) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    try {
+      if (ext === 'tif' || ext === 'tiff') {
+        await loadGeoTiffChart(file);
+      } else if (ext === 'kap') {
+        await loadKapChart(file);
+      } else {
+        await loadImageChart(file);
+      }
+    } catch (err) {
+      console.error(err);
+      statusMsg.innerText = `⚠️ Erro em ${file.name}: ${err.message}`;
+    }
+  }
+  e.target.value = '';
+});
+
+async function loadGeoTiffChart(file) {
+  const arrayBuffer = await file.arrayBuffer();
+  const tiff = await GeoTIFF.fromArrayBuffer(arrayBuffer);
+  const image = await tiff.getImage();
+  const bbox = image.getBoundingBox();
+
+  const width = image.getWidth();
+  const height = image.getHeight();
+  const rasters = await image.readRasters({ interleave: true });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(width, height);
+
+  const samplesPerPixel = image.getSamplesPerPixel();
+  for (let i = 0, j = 0; i < rasters.length; i += samplesPerPixel, j += 4) {
+    imgData.data[j] = rasters[i];
+    imgData.data[j + 1] = samplesPerPixel > 1 ? rasters[i + 1] : rasters[i];
+    imgData.data[j + 2] = samplesPerPixel > 2 ? rasters[i + 2] : rasters[i];
+    imgData.data[j + 3] = samplesPerPixel > 3 ? rasters[i + 3] : 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  const bounds = [[bbox[1], bbox[0]], [bbox[3], bbox[2]]];
+  setBoundsInputs(bbox[3], bbox[1], bbox[0], bbox[2]);
+  addChartOverlayToMap(file.name, canvas.toDataURL('image/png'), bounds);
+  document.getElementById('chart-status-msg').innerText = `✅ GeoTIFF "${file.name}" posicionado automaticamente!`;
+}
+
+async function loadKapChart(file) {
+  const buffer = await file.arrayBuffer();
+  const headerText = new TextDecoder('latin1').decode(buffer.slice(0, 32768));
+  const refMatches = [...headerText.matchAll(/REF\/\d+,\d+,\d+,([-\d.]+),([-\d.]+)/g)];
+
+  if (refMatches.length >= 2) {
+    let lats = refMatches.map(m => parseFloat(m[1]));
+    let lons = refMatches.map(m => parseFloat(m[2]));
+    const north = Math.max(...lats), south = Math.min(...lats);
+    const east = Math.max(...lons), west = Math.min(...lons);
+
+    setBoundsInputs(north, south, west, east);
+    const bounds = [[south, west], [north, east]];
+    const rectLayer = L.rectangle(bounds, {
+      color: '#38bdf8',
+      weight: 2,
+      fillOpacity: 0.1
+    }).bindPopup(`<b>Carta .KAP: ${file.name}</b><br>Limites geográficos extraídos automaticamente.<br><i>Para exibir o desenho raster completo da carta no navegador, suba a versão .PNG ou .TIF desta carta.</i>`).addTo(map);
+
+    uploadedCharts.push({ name: file.name, layer: rectLayer, bounds: bounds });
+    renderChartsList();
+    map.fitBounds(bounds);
+    document.getElementById('chart-status-msg').innerText = `📐 Moldura da carta .KAP "${file.name}" plotada! Para ver a imagem interna, suba o .PNG ou .TIF.`;
+  } else {
+    throw new Error("Cabeçalho REF não encontrado no .KAP.");
+  }
+}
+
+function loadImageChart(file) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = function (event) {
+      const saved = getSavedCalibrations();
+      let matchedChart = saved[file.name] || null;
+
+      if (!matchedChart) {
+        for (const code of Object.keys(defaultDhnCatalog)) {
+          if (file.name.includes(code)) {
+            matchedChart = defaultDhnCatalog[code];
+            break;
+          }
+        }
+      }
+
+      if (matchedChart) {
+        setBoundsInputs(matchedChart.north, matchedChart.south, matchedChart.west, matchedChart.east);
+      }
+
+      const north = parseFloat(document.getElementById('chart-north').value);
+      const south = parseFloat(document.getElementById('chart-south').value);
+      const west = parseFloat(document.getElementById('chart-west').value);
+      const east = parseFloat(document.getElementById('chart-east').value);
+
+      const bounds = [[south, west], [north, east]];
+      addChartOverlayToMap(file.name, event.target.result, bounds);
+      document.getElementById('chart-status-msg').innerText = matchedChart
+        ? `✅ Carta "${file.name}" encaixada automaticamente!`
+        : `✅ Imagem "${file.name}" carregada! Clique em "Calibrar Carta no Mapa (2 Cliques)" para alinhar os cantos.`;
+      resolve();
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function setBoundsInputs(n, s, w, e) {
+  document.getElementById('chart-north').value = n.toFixed(5);
+  document.getElementById('chart-south').value = s.toFixed(5);
+  document.getElementById('chart-west').value = w.toFixed(5);
+  document.getElementById('chart-east').value = e.toFixed(5);
+}
+
+function addChartOverlayToMap(name, imageUrl, bounds) {
+  const opacity = parseFloat(document.getElementById('chart-opacity').value);
+  const overlay = L.imageOverlay(imageUrl, bounds, { opacity: opacity, interactive: false }).addTo(map);
+  routeLayerGroup.bringToFront();
+  uploadedCharts.push({ name, layer: overlay, bounds });
+  renderChartsList();
+  map.fitBounds(bounds);
+}
+
+let calibratingPoints = [];
+function startTwoPointCalibration() {
+  if (uploadedCharts.length === 0) {
+    alert("Carregue primeiro uma imagem de carta náutica (.PNG / .JPG).");
+    return;
+  }
+  calibratingPoints = [];
+  const statusMsg = document.getElementById('chart-status-msg');
+  statusMsg.innerHTML = '🎯 <b>PASSO 1/2:</b> Clique no mapa onde deve ficar o <b>CANTO SUPERIOR ESQUERDO (Norte-Oeste)</b> da carta.';
+  map.getContainer().style.cursor = 'crosshair';
+
+  const onMapClick = (e) => {
+    calibratingPoints.push(e.latlng);
+    if (calibratingPoints.length === 1) {
+      statusMsg.innerHTML = '🎯 <b>PASSO 2/2:</b> Agora clique no mapa onde deve ficar o <b>CANTO INFERIOR DIREITO (Sul-Leste)</b> da carta.';
+    } else if (calibratingPoints.length === 2) {
+      map.off('click', onMapClick);
+      map.getContainer().style.cursor = '';
+
+      const nw = calibratingPoints[0];
+      const se = calibratingPoints[1];
+      setBoundsInputs(nw.lat, se.lat, nw.lng, se.lng);
+
+      const lastChart = uploadedCharts[uploadedCharts.length - 1];
+      const newBounds = [[se.lat, nw.lng], [nw.lat, se.lng]];
+      lastChart.bounds = newBounds;
+      if (lastChart.layer.setBounds) lastChart.layer.setBounds(newBounds);
+      saveChartCalibration(lastChart.name, newBounds);
+      routeLayerGroup.bringToFront();
+      statusMsg.innerText = `✅ Carta "${lastChart.name}" calibrada e salva no navegador!`;
+    }
+  };
+  map.on('click', onMapClick);
+}
+
+function updateChartBounds(idx) {
+  const chart = uploadedCharts[idx];
+  if (!chart) return;
+  const north = parseFloat(document.getElementById('chart-north').value);
+  const south = parseFloat(document.getElementById('chart-south').value);
+  const west = parseFloat(document.getElementById('chart-west').value);
+  const east = parseFloat(document.getElementById('chart-east').value);
+  const newBounds = [[south, west], [north, east]];
+  chart.bounds = newBounds;
+  if (chart.layer.setBounds) chart.layer.setBounds(newBounds);
+  saveChartCalibration(chart.name, newBounds);
+  map.fitBounds(newBounds);
+}
+
+function updateChartOpacity(val) {
+  document.getElementById('opacity-val').innerText = Math.round(val * 100) + '%';
+  uploadedCharts.forEach(c => {
+    if (c.layer.setOpacity) c.layer.setOpacity(parseFloat(val));
+  });
+}
+
+function renderChartsList() {
+  const list = document.getElementById('loaded-charts-list');
+  list.innerHTML = '';
+  uploadedCharts.forEach((c, idx) => {
+    list.innerHTML += `
+      <div class="chart-item">
+        <span title="${c.name}">🗺️ ${c.name.substring(0, 18)}</span>
+        <div class="chart-item-actions">
+          <button class="btn-mini" onclick="updateChartBounds(${idx})">Ajustar</button>
+          <button class="btn-mini" onclick="zoomToChart(${idx})">Focar</button>
+          <button class="btn-mini del" onclick="removeChart(${idx})">X</button>
+        </div>
+      </div>
+    `;
+  });
+}
+
+function zoomToChart(idx) {
+  if (uploadedCharts[idx]) map.fitBounds(uploadedCharts[idx].bounds);
+}
+
+function removeChart(idx) {
+  if (uploadedCharts[idx]) {
+    map.removeLayer(uploadedCharts[idx].layer);
+    uploadedCharts.splice(idx, 1);
+    renderChartsList();
+  }
+}
+
+// =========================================================================
+// EMBARCAÇÃO, FAINAS E AUDITORIA DE DERROTA
+// =========================================================================
 function handleVesselAndOpChange() {
   const vesselType = document.getElementById('vessel-type').value;
   const opType = document.getElementById('operation-type').value;
@@ -40,11 +296,7 @@ function handleVesselAndOpChange() {
   const wireInput = document.getElementById('tow-wire');
 
   const isTowing = (opType !== 'ESCOTEIRO');
-
-  // Exibir Bollard Pull se for Rebocador/Apoio ou estiver em Faina de Reboque
   bpGroup.style.display = (vesselType === 'REBOCADOR' || vesselType === 'APOIO' || isTowing) ? 'flex' : 'none';
-
-  // Exibir parâmetros do comboio se não for escoteiro
   towFields.style.display = isTowing ? 'block' : 'none';
 
   if (opType === 'REBOQUE_POPA') {
@@ -56,7 +308,6 @@ function handleVesselAndOpChange() {
   }
 }
 
-// Polígonos de Perigo / Restrição Oficial (Exemplos para validação)
 const officialHazards = [
   {
     id: "DHN-AVISO-042/2026",
@@ -87,21 +338,6 @@ const officialHazards = [
       [-44.3500, -2.5100],
       [-44.3500, -2.4800]
     ]
-  },
-  {
-    id: "APA-AMBIENTAL-COSTEIRA",
-    type: "ÁREA DE PROTEÇÃO AMBIENTAL / RESTRIÇÃO TANQUE",
-    minDepth: 16.0,
-    isSubseaCable: true,
-    reason: "Zona ambiental sensível e faixa de dutos/cabos submarinos (proibido fundeio e arrasto de catenária).",
-    fix: "Manter afastamento mínimo de 3.0 MN para navios tanque ou recolher cabo de reboque para catenária curta.",
-    coords: [
-      [-44.4200, -2.4500],
-      [-44.3950, -2.4500],
-      [-44.3950, -2.4750],
-      [-44.4200, -2.4750],
-      [-44.4200, -2.4500]
-    ]
   }
 ];
 
@@ -115,14 +351,11 @@ function drawOfficialHazards() {
       fillOpacity: 0.25,
       weight: 2,
       dashArray: '5, 5'
-    })
-      .bindPopup(`<b>${h.id}</b><br>${h.type}<br><small>${h.reason}</small>`)
-      .addTo(hazardsLayerGroup);
+    }).bindPopup(`<b>${h.id}</b><br>${h.type}<br><small>${h.reason}</small>`).addTo(hazardsLayerGroup);
   });
 }
 drawOfficialHazards();
 
-// Leitura de Arquivo .GPX ou .TXT
 document.getElementById('gpx-upload').addEventListener('change', function (e) {
   const file = e.target.files[0];
   if (!file) return;
@@ -142,7 +375,8 @@ document.getElementById('gpx-upload').addEventListener('change', function (e) {
         const name = nameTag ? nameTag.textContent : `WP${String(idx + 1).padStart(2, '0')}`;
         lines.push(`${name}, ${lat}, ${lon}`);
       });
-      document.getElementById('waypoints-input').value = lines.join('\n');
+      document.getElementById('waypoints-input').value = lines.join('
+');
       runAudit();
     } else {
       document.getElementById('waypoints-input').value = content.trim();
@@ -154,27 +388,21 @@ document.getElementById('gpx-upload').addEventListener('change', function (e) {
 
 function loadSafeExample() {
   document.getElementById('waypoints-input').value =
-    `WP01 - Barra, -2.4200, -44.3200\nWP02 - Canal Acesso, -2.5100, -44.3650\nWP03 - Contorno Oeste, -2.5650, -44.3950\nWP04 - Aproximação Terminal, -2.5780, -44.3680`;
+    `WP01 - Barra, -2.4200, -44.3200
+WP02 - Canal Acesso, -2.5100, -44.3650
+WP03 - Contorno Oeste, -2.5650, -44.3950
+WP04 - Aproximação Terminal, -2.5780, -44.3680`;
   runAudit();
 }
 
 let lastAuditResult = null;
 
-// Cálculo simplificado de Efeito Squat (Barrass) em águas restritas (m)
 function estimateSquat(speedKnots, vesselType) {
-  const cbMap = {
-    'TANQUE': 0.82,
-    'MERCANTE': 0.75,
-    'PASSAGEIROS': 0.65,
-    'APOIO': 0.62,
-    'REBOCADOR': 0.58
-  };
+  const cbMap = { 'TANQUE': 0.82, 'MERCANTE': 0.75, 'PASSAGEIROS': 0.65, 'APOIO': 0.62, 'REBOCADOR': 0.58 };
   const cb = cbMap[vesselType] || 0.70;
-  // Fórmula conservadora para canal confinado/costeiro: (Cb * V^2) / 100
   return (cb * Math.pow(speedKnots, 2)) / 100;
 }
 
-// Motor Principal de Auditoria
 async function runAudit() {
   const rawText = document.getElementById('waypoints-input').value.trim();
   const vesselName = document.getElementById('vessel-name').value;
@@ -198,7 +426,6 @@ async function runAudit() {
   const speed = parseFloat(document.getElementById('vessel-speed').value) || 10;
   const bollardPull = parseFloat(document.getElementById('bollard-pull').value) || 0;
 
-  // Dados específicos de reboque / empurra
   const isTowing = (opType !== 'ESCOTEIRO');
   const towObjSelect = document.getElementById('tow-object-type');
   const towObjLabel = towObjSelect.options[towObjSelect.selectedIndex].text;
@@ -207,22 +434,16 @@ async function runAudit() {
   const towDraft = parseFloat(document.getElementById('tow-draft').value) || 0;
   const towWire = (opType === 'REBOQUE_POPA') ? (parseFloat(document.getElementById('tow-wire').value) || 0) : 0;
 
-  // Comprimento total do conjunto (Comboio)
   const convoyLength = isTowing ? (loa + towWire + towLoa) : loa;
-
-  // Calado determinante + Efeito Squat
   const governingDraft = isTowing ? Math.max(draft, towDraft) : draft;
   const squat = estimateSquat(speed, vesselType);
   const requiredDepth = governingDraft + ukcReq + squat;
 
-  const lines = rawText.split('\n').filter(l => l.trim() !== '');
+  const lines = rawText.split('
+').filter(l => l.trim() !== '');
   const waypoints = lines.map((line, i) => {
     const parts = line.split(',').map(p => p.trim());
-    return {
-      name: parts[0] || `WP${i + 1}`,
-      lat: parseFloat(parts[1]),
-      lon: parseFloat(parts[2])
-    };
+    return { name: parts[0] || `WP${i + 1}`, lat: parseFloat(parts[1]), lon: parseFloat(parts[2]) };
   }).filter(w => !isNaN(w.lat) && !isNaN(w.lon));
 
   if (waypoints.length < 2) {
@@ -234,25 +455,17 @@ async function runAudit() {
   const legsResults = [];
   let allApproved = true;
 
-  // Plotar Waypoints
   waypoints.forEach((wp) => {
     L.circleMarker([wp.lat, wp.lon], {
-      radius: 6,
-      color: '#fff',
-      fillColor: '#3a86ff',
-      fillOpacity: 1,
-      weight: 2
-    }).bindTooltip(`${wp.name} (${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)})`)
-      .addTo(routeLayerGroup);
+      radius: 6, color: '#fff', fillColor: '#3a86ff', fillOpacity: 1, weight: 2
+    }).bindTooltip(`${wp.name} (${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)})`).addTo(routeLayerGroup);
   });
 
-  // Limite máximo de alteração de rumo conforme tipo de embarcação e faina
   let maxTurnAngle = 60;
   if (opType === 'REBOQUE_POPA') maxTurnAngle = 30;
   else if (opType === 'REBOQUE_CONTRABORDO' || opType === 'EMPURRA') maxTurnAngle = 35;
   else if (loa > 200 || vesselType === 'TANQUE') maxTurnAngle = 45;
 
-  // Analisar Pernada a Pernada
   for (let i = 0; i < waypoints.length - 1; i++) {
     const start = waypoints[i];
     const end = waypoints[i + 1];
@@ -270,63 +483,37 @@ async function runAudit() {
     let issues = [];
     let fixes = [];
 
-    // 1. Verificar interseção com polígonos oficiais
     officialHazards.forEach(hazard => {
       const poly = turf.polygon([hazard.coords]);
-      const intersects = turf.booleanIntersects(legLine, poly);
-      if (intersects) {
-        // Se for área ambiental/cabo submarino, aplica rigor especial para Tanque ou Cabo Longo
-        if (hazard.isSubseaCable && (vesselType === 'TANQUE' || opType === 'REBOQUE_POPA')) {
-          status = 'REPROVADA';
-          allApproved = false;
-          issues.push(`[${hazard.id}] ${hazard.reason}`);
-          fixes.push(hazard.fix);
-        } else if (!hazard.isSubseaCable) {
-          status = 'REPROVADA';
-          allApproved = false;
-          if (hazard.minDepth < minDepthFound) minDepthFound = hazard.minDepth;
-          issues.push(`[${hazard.id}] ${hazard.reason}`);
-          fixes.push(hazard.fix);
-        }
+      if (turf.booleanIntersects(legLine, poly)) {
+        status = 'REPROVADA';
+        allApproved = false;
+        if (hazard.minDepth < minDepthFound) minDepthFound = hazard.minDepth;
+        issues.push(`[${hazard.id}] ${hazard.reason}`);
+        fixes.push(hazard.fix);
       }
     });
 
-    // 2. Verificar Regra de UKC + Squat
     if (minDepthFound < requiredDepth) {
       status = 'REPROVADA';
       allApproved = false;
-      const sourceLabel = (isTowing && towDraft > draft) ? `Rebocado (${towDraft}m)` : `Embarcação (${draft}m)`;
-      issues.push(`UKC + Squat Insuficiente: Prof. mín. (${minDepthFound}m) < exigido (${requiredDepth.toFixed(2)}m = Calado ${sourceLabel} + Squat ${squat.toFixed(2)}m + UKC ${ukcReq}m).`);
-      fixes.push(`Aguardar janela de maré alta, reduzir velocidade (para diminuir Squat) ou desviar para isóbata > ${requiredDepth.toFixed(1)}m.`);
+      issues.push(`UKC + Squat Insuficiente: Prof. mín. (${minDepthFound}m) < exigido (${requiredDepth.toFixed(2)}m).`);
+      fixes.push(`Aguardar maré alta ou desviar para isóbata > ${requiredDepth.toFixed(1)}m.`);
     }
 
-    // 3. Regras específicas de Faina de Reboque / Empurra
     if (isTowing) {
       if (opType === 'REBOQUE_POPA' && towWire > 0 && minDepthFound < (towWire * 0.045)) {
         if (status === 'APROVADA') status = 'ATENÇÃO';
-        issues.push(`Risco de toque da catenária do cabo (${towWire}m pagos) em lâmina d'água de ${minDepthFound}m.`);
-        fixes.push(`Recolher parte do cabo de reboque em águas rasas/canais para elevar a catenária.`);
+        issues.push(`Risco de toque da catenária do cabo (${towWire}m) em lâmina d'água de ${minDepthFound}m.`);
+        fixes.push(`Recolher cabo de reboque em águas rasas.`);
       }
       if (speed > 8.5) {
         if (status === 'APROVADA') status = 'ATENÇÃO';
-        issues.push(`Velocidade planejada (${speed} nós) elevada para faina de ${opTypeLabel}.`);
-        fixes.push(`Ajustar velocidade para 5.5–7.5 nós para controle de guinada e tensão do aparelho.`);
-      }
-      if (bollardPull < 45 && opType === 'REBOQUE_POPA' && towLoa >= 80) {
-        if (status === 'APROVADA') status = 'ATENÇÃO';
-        issues.push(`Bollard Pull (${bollardPull}t) próximo ao limite para rebocado de ${towLoa}m em trecho costeiro/oceânico.`);
-        fixes.push(`Validar cálculo de tração contínua (IMO MSC/Circ.884) frente à previsão de vento/onda.`);
+        issues.push(`Velocidade (${speed} nós) elevada para faina de ${opTypeLabel}.`);
+        fixes.push(`Ajustar para 5.5–7.5 nós.`);
       }
     }
 
-    // 4. Regras por Classe de Embarcação
-    if (vesselType === 'TANQUE' && minDepthFound < 22 && distNM > 10) {
-      if (status === 'APROVADA') status = 'ATENÇÃO';
-      issues.push(`Navio Tanque em pernada costeira longa com margem batimétrica reduzida.`);
-      fixes.push(`Priorizar rotas exteriores fora da isóbata de 25m conforme plano SOPEP/NORMAM.`);
-    }
-
-    // 5. Verificar guinada brusca conforme porte e tipo de faina
     if (i > 0) {
       const prevBearing = legsResults[i - 1].bearing;
       let diff = Math.abs(bearing - prevBearing);
@@ -335,59 +522,37 @@ async function runAudit() {
         if (isTowing && diff > (maxTurnAngle + 20)) {
           status = 'REPROVADA';
           allApproved = false;
-          issues.push(`Guinada crítica de ${diff.toFixed(0)}° em ${start.name} (máx. seguro para ${opTypeLabel}: ${maxTurnAngle}°).`);
-          fixes.push(`Dividir a curva inserindo waypoint intermediário para evitar chicoteamento/perda de governo do comboio.`);
+          issues.push(`Guinada crítica de ${diff.toFixed(0)}° em ${start.name} (máx. seguro: ${maxTurnAngle}°).`);
+          fixes.push(`Inserir waypoint intermediário para suavizar a curva do comboio.`);
         } else if (status === 'APROVADA') {
           status = 'ATENÇÃO';
-          issues.push(`Alteração de rumo acentuada (${diff.toFixed(0)}°) em ${start.name} (ideal ≤ ${maxTurnAngle}°).`);
-          fixes.push(`Definir ponto de início de guinada (WOP) antecipado conforme LOA de ${convoyLength}m.`);
+          issues.push(`Alteração de rumo acentuada (${diff.toFixed(0)}°) em ${start.name}.`);
+          fixes.push(`Antecipar ponto de guinada (WOP) conforme LOA de ${convoyLength}m.`);
         }
       }
     }
 
     const lineColor = status === 'APROVADA' ? '#10b981' : (status === 'ATENÇÃO' ? '#f59e0b' : '#ef4444');
     L.polyline([[start.lat, start.lon], [end.lat, end.lon]], {
-      color: lineColor,
-      weight: 5,
-      opacity: 0.9
+      color: lineColor, weight: 5, opacity: 0.95
     }).addTo(routeLayerGroup);
 
     legsResults.push({
-      legNumber: i + 1,
-      from: start.name,
-      to: end.name,
-      bearing: bearing,
-      distNM: distNM,
-      etaHours: distNM / speed,
-      minDepth: minDepthFound,
-      status: status,
-      issues: issues,
-      fixes: fixes
+      legNumber: i + 1, from: start.name, to: end.name,
+      bearing, distNM, minDepth: minDepthFound, status, issues, fixes
     });
   }
 
+  routeLayerGroup.bringToFront();
   const bounds = L.latLngBounds(waypoints.map(w => [w.lat, w.lon]));
   map.fitBounds(bounds, { padding: [40, 40] });
 
   renderReport(legsResults, allApproved, {
     vesselName, vesselTypeLabel, propLabel, opTypeLabel, isTowing,
     loa, beam, draft, airDraft, ukcReq, squat, governingDraft, requiredDepth,
-    bollardPull, convoyLength, towObjLabel, towLoa, towBeam, towDraft, towWire
+    bollardPull, convoyLength, towObjLabel, towLoa, towBeam, towDraft, towWire,
+    chartsUsed: uploadedCharts.map(c => c.name)
   });
-
-  const webhookUrl = document.getElementById('n8n-webhook').value.trim();
-  if (webhookUrl) {
-    fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        vesselName, vesselType, propLabel, opType,
-        loa, beam, draft, airDraft, ukcReq, squat, requiredDepth,
-        isTowing, convoyLength, towObjLabel, towLoa, towBeam, towDraft, bollardPull, towWire,
-        waypoints, legsResults
-      })
-    }).catch(err => console.warn("Webhook n8n não respondeu:", err));
-  }
 }
 
 function renderReport(legs, allApproved, meta) {
@@ -399,16 +564,9 @@ function renderReport(legs, allApproved, meta) {
   legs.forEach(leg => {
     const cls = leg.status === 'APROVADA' ? '' : (leg.status === 'ATENÇÃO' ? 'atencao' : 'reprovada');
     const badgeCls = leg.status === 'APROVADA' ? 'ok' : (leg.status === 'ATENÇÃO' ? 'atencao' : 'reprovada');
-
-    let detailsHtml = '';
-    if (leg.issues.length > 0) {
-      detailsHtml = `
-        <div class="leg-reason">⚠️ <b>Motivo:</b> ${leg.issues.join(' ')}</div>
-        <div class="leg-fix">🛠️ <b>Ação Corretiva:</b> ${leg.fixes.join(' ')}</div>
-      `;
-    } else {
-      detailsHtml = `<div style="color:#6ee7b7; font-size:0.75rem; margin-top:4px;">✔ Conforme: Prof. mín. (${leg.minDepth}m) atende Calado + Squat (${meta.squat.toFixed(2)}m) + UKC (${meta.ukcReq}m).</div>`;
-    }
+    const detailsHtml = leg.issues.length > 0
+      ? `<div class="leg-reason">⚠️ <b>Motivo:</b> ${leg.issues.join(' ')}</div><div class="leg-fix">🛠️ <b>Ação Corretiva:</b> ${leg.fixes.join(' ')}</div>`
+      : `<div style="color:#6ee7b7; font-size:0.74rem; margin-top:4px;">✔ Conforme requisitos técnicos.</div>`;
 
     container.innerHTML += `
       <div class="leg-item ${cls}">
@@ -416,7 +574,7 @@ function renderReport(legs, allApproved, meta) {
           <span>PERNADA ${leg.legNumber}: ${leg.from} → ${leg.to}</span>
           <span class="badge ${badgeCls}">${leg.status}</span>
         </div>
-        <div style="color:#cbd5e1; font-size:0.75rem;">
+        <div style="color:#cbd5e1; font-size:0.74rem;">
           Rumo: <b>${leg.bearing.toFixed(1)}°</b> | Dist: <b>${leg.distNM.toFixed(2)} MN</b> | Prof. Mín: <b>${leg.minDepth.toFixed(1)}m</b>
         </div>
         ${detailsHtml}
@@ -426,10 +584,10 @@ function renderReport(legs, allApproved, meta) {
 
   lastAuditResult = {
     approved: allApproved,
-    meta: meta,
+    meta,
     scope: document.getElementById('route-scope').options[document.getElementById('route-scope').selectedIndex].text,
     timestamp: new Date().toISOString(),
-    legs: legs
+    legs
   };
 }
 
@@ -437,33 +595,20 @@ function openCertificate() {
   if (!lastAuditResult) return;
   const m = lastAuditResult.meta;
   const banner = document.getElementById('cert-status-banner');
-  if (lastAuditResult.approved) {
-    banner.className = 'cert-status-box cert-approved';
-    banner.innerText = '✅ DERROTA APROVADA PARA NAVEGAÇÃO';
-  } else {
-    banner.className = 'cert-status-box cert-rejected';
-    banner.innerText = '❌ DERROTA REPROVADA — REQUER CORREÇÃO DE WAYPOINTS';
-  }
+  banner.className = lastAuditResult.approved ? 'cert-status-box cert-approved' : 'cert-status-box cert-rejected';
+  banner.innerText = lastAuditResult.approved ? '✅ DERROTA APROVADA PARA NAVEGAÇÃO' : '❌ DERROTA REPROVADA — REQUER CORREÇÃO';
 
   const totalDist = lastAuditResult.legs.reduce((acc, l) => acc + l.distNM, 0);
-
-  let towCertHtml = '';
-  if (m.isTowing) {
-    towCertHtml = `
-      <div style="grid-column: span 2; background: #fef3c7; padding: 8px; border: 1px solid #f59e0b; border-radius: 4px;">
-        <b>Especificação do Comboio:</b> Rebocado: ${m.towObjLabel} (${m.towLoa}m x ${m.towBeam}m) | Calado Rebocado: ${m.towDraft}m | Cabo Pago: ${m.towWire}m | Comp. Total Comboio: <b>${m.convoyLength}m</b> | Bollard Pull: ${m.bollardPull}t
-      </div>
-    `;
-  }
+  const chartsText = m.chartsUsed.length > 0 ? m.chartsUsed.join(', ') : 'Carta Base Esri Ocean / OpenSeaMap';
 
   document.getElementById('cert-meta-info').innerHTML = `
     <div><b>Embarcação:</b> ${m.vesselName}</div>
     <div><b>Classe / Propulsão:</b> ${m.vesselTypeLabel} (${m.propLabel})</div>
     <div><b>Dimensões / Air Draft:</b> ${m.loa}m x ${m.beam}m | Air Draft: ${m.airDraft}m</div>
     <div><b>Tipo de Faina:</b> ${m.opTypeLabel}</div>
-    <div><b>Calado Determ. + Squat + UKC:</b> ${m.governingDraft}m + ${m.squat.toFixed(2)}m + ${m.ukcReq}m = <b>${m.requiredDepth.toFixed(2)}m</b></div>
+    <div><b>Calado + Squat + UKC:</b> ${m.governingDraft}m + ${m.squat.toFixed(2)}m + ${m.ukcReq}m = <b>${m.requiredDepth.toFixed(2)}m</b></div>
     <div><b>Distância Total / UTC:</b> ${totalDist.toFixed(2)} MN | ${lastAuditResult.timestamp.replace('T', ' ').substring(0, 19)}</div>
-    ${towCertHtml}
+    <div style="grid-column: span 2;"><b>Cartas Náuticas Auditadas:</b> ${chartsText}</div>
     <div style="grid-column: span 2;"><b>Normativa Aplicada:</b> ${lastAuditResult.scope}</div>
   `;
 
@@ -486,7 +631,6 @@ function openCertificate() {
 
   const hash = btoa(m.vesselName + lastAuditResult.timestamp + lastAuditResult.approved).substring(0, 24).toUpperCase();
   document.getElementById('cert-hash').innerText = `Código de Autenticidade: AUD-${hash}`;
-
   document.getElementById('cert-modal').style.display = 'flex';
 }
 

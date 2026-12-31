@@ -5,13 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Verificador Oficial de Derrotas Marítimas | Auditoria Náutica</title>
 
-  <!-- Leaflet CSS -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  
-  <!-- Fontes -->
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
-
-  <!-- CSS Local Linkado -->
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -19,18 +14,62 @@
 <header>
   <div>
     <h1>⚓ AUDITORIA DE DERROTAS MARÍTIMAS (DHN / NORMAM / SOLAS)</h1>
-    <span>Sistema de Verificação Geoespacial, Batimétrica e Avisos aos Navegantes</span>
+    <span>Sistema de Verificação Geoespacial, Batimétrica e Cartas Náuticas DHN</span>
   </div>
-  <span id="utc-clock">UTC: --:--:--</span>
+  <div class="header-actions">
+    <input type="file" id="chart-upload" accept=".png,.jpg,.jpeg,.tif,.tiff,.kap" multiple style="display:none;" />
+    <button type="button" class="btn-header-chart" onclick="document.getElementById('chart-upload').click()">
+      🗺️ UPLOAD DE CARTAS (.TIF / .KAP / .PNG / .JPG)
+    </button>
+    <span id="utc-clock">UTC: --:--:--</span>
+  </div>
 </header>
 
 <div class="workspace">
-  <!-- PAINEL DE CONTROLE -->
   <div class="sidebar">
     
-    <!-- 1. Dados da Embarcação e Faina -->
+    <!-- 1. Gerenciador de Cartas Náuticas DHN -->
+    <div class="section-card highlight-card">
+      <h2>1. Cartas Náuticas DHN (Costa do Brasil)</h2>
+      <button type="button" class="btn btn-chart-upload" onclick="document.getElementById('chart-upload').click()">
+        📂 SELECIONAR CARTA(S) (.TIF, .KAP, .PNG, .JPG)
+      </button>
+
+      <div class="form-grid" style="margin-top: 8px;">
+        <div class="form-group">
+          <label>Lat. Norte (Topo)</label>
+          <input type="number" id="chart-north" step="0.0001" value="-2.3333" />
+        </div>
+        <div class="form-group">
+          <label>Lat. Sul (Base)</label>
+          <input type="number" id="chart-south" step="0.0001" value="-2.6667" />
+        </div>
+        <div class="form-group">
+          <label>Lon. Oeste (Esq.)</label>
+          <input type="number" id="chart-west" step="0.0001" value="-44.5167" />
+        </div>
+        <div class="form-group">
+          <label>Lon. Leste (Dir.)</label>
+          <input type="number" id="chart-east" step="0.0001" value="-44.1833" />
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-top: 8px;">
+        <label>Opacidade da Carta: <span id="opacity-val">95%</span></label>
+        <input type="range" id="chart-opacity" min="0.1" max="1" step="0.05" value="0.95" oninput="updateChartOpacity(this.value)" />
+      </div>
+
+      <button type="button" class="btn btn-secondary" id="btn-calibrate" onclick="startTwoPointCalibration()">
+        🎯 Calibrar Carta no Mapa (2 Cliques)
+      </button>
+
+      <div id="loaded-charts-list" class="charts-list"></div>
+      <div id="chart-status-msg" class="chart-hint">💡 <b>GeoTIFF (.tif)</b> e <b>BSB (.kap)</b> posicionam automaticamente. Para <b>PNG/JPG</b>, use a calibração por 2 cliques (salva automaticamente).</div>
+    </div>
+
+    <!-- 2. Parâmetros da Embarcação e Faina -->
     <div class="section-card">
-      <h2>1. Parâmetros da Embarcação & Faina</h2>
+      <h2>2. Parâmetros da Embarcação & Faina</h2>
       <div class="form-grid">
         <div class="form-group full">
           <label>Nome do Navio / Rebocador / IMO</label>
@@ -101,7 +140,6 @@
           </select>
         </div>
 
-        <!-- Seleção da Faina -->
         <div class="form-group full" style="margin-top: 4px; border-top: 1px solid var(--border); padding-top: 8px;">
           <label style="color: #93c5fd; font-weight: 700;">Tipo de Faina / Operação</label>
           <select id="operation-type" onchange="handleVesselAndOpChange()">
@@ -112,7 +150,6 @@
           </select>
         </div>
 
-        <!-- Campos Dinâmicos Exclusivos para Faina de Reboque / Empurra -->
         <div id="tow-fields" class="tow-box full" style="display: none;">
           <div class="tow-title">🔗 Especificações do Comboio & Rebocado</div>
           <div class="form-grid">
@@ -146,9 +183,9 @@
       </div>
     </div>
 
-    <!-- 2. Importação ou Edição de Waypoints -->
+    <!-- 3. Derrota Planejada -->
     <div class="section-card">
-      <h2>2. Derrota Planejada (GPX ou Waypoints)</h2>
+      <h2>3. Derrota Planejada (GPX ou Waypoints)</h2>
       <div class="form-group" style="margin-bottom: 8px;">
         <label>Importar Arquivo .GPX ou .TXT (ECDIS / Plotter)</label>
         <input type="file" id="gpx-upload" accept=".gpx,.xml,.txt" />
@@ -164,25 +201,24 @@ WP04 - Aproximação Terminal, -2.5780, -44.3680</textarea>
       <button class="btn btn-secondary" onclick="loadSafeExample()">✅ Carregar Derrota Exemplo</button>
     </div>
 
-    <!-- 3. Integração n8n -->
+    <!-- 4. Integração n8n -->
     <div class="section-card">
-      <h2>3. Integração n8n (Avisos & Meteo)</h2>
+      <h2>4. Integração n8n (Avisos & Meteo)</h2>
       <div class="form-group">
         <label>URL do Webhook n8n (Opcional)</label>
         <input type="text" id="n8n-webhook" placeholder="https://seu-n8n.onrender.com/webhook/auditoria" />
       </div>
     </div>
 
-    <!-- 4. Relatório Pernada a Pernada -->
+    <!-- 5. Relatório Pernada a Pernada -->
     <div class="section-card" id="report-section" style="display: none;">
-      <h2>4. Parecer Técnico Pernada a Pernada</h2>
+      <h2>5. Parecer Técnico Pernada a Pernada</h2>
       <div id="legs-container"></div>
       <button class="btn btn-cert" id="btn-open-cert" onclick="openCertificate()">📜 EMITIR CERTIFICADO DE AUDITORIA</button>
     </div>
 
   </div>
 
-  <!-- MAPA INTERATIVO -->
   <div id="map"></div>
 </div>
 
@@ -195,7 +231,6 @@ WP04 - Aproximação Terminal, -2.5780, -44.3680</textarea>
     </div>
 
     <div id="cert-status-banner" class="cert-status-box"></div>
-
     <div class="cert-meta" id="cert-meta-info"></div>
 
     <p style="font-size: 0.85rem; font-weight: 700; margin-bottom: 8px;">Detalhamento das Pernadas Avaliadas:</p>
@@ -225,11 +260,9 @@ WP04 - Aproximação Terminal, -2.5780, -44.3680</textarea>
   </div>
 </div>
 
-<!-- Bibliotecas Externas (Leaflet e Turf.js) -->
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
-
-<!-- JS Local Linkado -->
+<script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
 <script src="script.js"></script>
 
 </body>
