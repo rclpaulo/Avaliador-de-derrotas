@@ -29,3 +29,108 @@ function render(){if(!last)return;$('report-section').hidden=false;text('summary
 $('audit-btn').onclick=audit;
 $('btn-open-cert').onclick=()=>{if(!last)return;text('cert-status-banner',`PARECER ${last.status} — NÃO AUTORIZA NAVEGAÇÃO`);text('cert-meta-info',`Embarcação: ${last.vessel} | UTC: ${last.utc} | Distância: ${last.total.toFixed(2)} MN | Profundidade estimada requerida: ${last.required.toFixed(2)} m | Fonte declarada: ${last.source||'Não informada'}`);const body=$('cert-legs-table').querySelector('tbody');body.replaceChildren();last.legs.forEach(l=>{const tr=document.createElement('tr');[`${l.number}: ${l.from} → ${l.to}`,l.bearing.toFixed(1)+'°',l.distance.toFixed(2),l.depth??'N/D',l.status,l.issues.join('; ')+' | '+l.fixes.join('; ')].forEach(t=>{const td=document.createElement('td');td.textContent=t;tr.append(td);});body.append(tr);});$('cert-modal').hidden=false;};
 $('close-cert').onclick=()=>$('cert-modal').hidden=true;$('print-btn').onclick=()=>window.print();
+/* ATUALIZACAO CARTOGRAFICA v1.1
+ * Adicionar este bloco AO FINAL do script.js atual.
+ * Corrige identificacao de GeoTIFF Mercator customizado e valida REF de KAP.
+ * Nao decodifica raster KAP nem reprojeta TIFF: nunca inventa alinhamento.
+ */
+(function () {
+  'use strict';
+  const input = document.getElementById('chart-upload');
+  const status = document.getElementById('chart-status-msg');
+  if (!input || !status || typeof L === 'undefined') return;
+  const oldInput = input.cloneNode(true);
+  input.replaceWith(oldInput); // remove listener antigo que confundia EPSG:4326 com CRS projetado
+  const report = (msg) => { status.textContent = msg; console.info('[Cartas]', msg); };
+  function boundsOK(b) {
+    return b.flat().every(Number.isFinite) && b[0][0] >= -90 && b[1][0] <= 90 &&
+      b[0][1] >= -180 && b[1][1] <= 180 && b[0][0] < b[1][0] && b[0][1] < b[1][1];
+  }
+  function putBounds(b) {
+    ['chart-south', 'chart-west', 'chart-north', 'chart-east'].forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el) el.value = b.flat()[i].toFixed(6);
+    });
+  }
+  function addFrame(name, b, message) {
+    if (!boundsOK(b)) throw new Error('Limites geográficos inválidos');
+    const layer = L.rectangle(b, {color:'#38bdf8', weight:2, fillOpacity:0.03}).addTo(map);
+    if (typeof charts !== 'undefined') { // lista do script atual
+      charts.push({name, layer, b, editable:false});
+      if (typeof renderCharts === 'function') renderCharts();
+    }
+    map.fitBounds(b);
+    report(message);
+  }
+  function readKAP(buffer, name) {
+    const header = new TextDecoder('latin1').decode(buffer.slice(0, 262144)).split('\x1a')[0];
+    const refs = [...header.matchAll(/^REF\s*\/\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/gm)]
+      .map(m => ({x:+m[1],y:+m[2],lat:+m[3],lon:+m[4]}));
+    if (refs.length < 3) throw new Error('KAP sem pontos REF suficientes');
+    const lats=refs.map(p=>p.lat), lons=refs.map(p=>p.lon);
+    const b=[[Math.min(...lats),Math.min(...lons)],[Math.max(...lats),Math.max(...lons)]];
+    const meta = header.match(/^KNP\/[^\r\n]*/m)?.[0] || 'Projeção não informada';
+    addFrame(name,b,`KAP ${name}: ${refs.length} pontos REF; ${meta}. Moldura somente. Raster BSB ainda requer decodificador e validação dos pontos de controle.`);
+  }
+  async function readTiff(file) {
+    if (typeof GeoTIFF === 'undefined') throw new Error('Biblioteca GeoTIFF indisponível');
+    const tif = await GeoTIFF.fromArrayBuffer(await file.arrayBuffer());
+    const image = await tif.getImage();
+    const keys = image.getGeoKeys();
+    const projected = Number(keys.ProjectedCSTypeGeoKey);
+    const geographic = Number(keys.GeographicTypeGeoKey);
+    const bbox = image.getBoundingBox();
+    const customMercator = projected === 32767 && Number(keys.ProjCoordTransGeoKey) === 7;
+    if (customMercator) {
+      report(`GeoTIFF ${file.name}: Mercator personalizado detectado (ProjectedCSType=32767, datum geográfico=${geographic}). Bounding box em unidades projetadas: ${bbox.join(', ')}. Não sobreposto: exige inversão da projeção e validação por pontos de controle. Os metadados não são coordenadas em graus.`);
+      return;
+    }
+    if (projected && projected !== 32767) {
+      report(`GeoTIFF ${file.name}: CRS projetado EPSG:${projected}. Reprojeção ainda não disponível; não sobreposto.`);
+      return;
+    }
+    if (geographic !== 4326) throw new Error('CRS geográfico não reconhecido como WGS84');
+    const b=[[bbox[1],bbox[0]],[bbox[3],bbox[2]]];
+    if (!boundsOK(b)) throw new Error('Bounding box fora dos limites WGS84');
+    const width=image.getWidth(), height=image.getHeight();
+    if (width*height>12000000) throw new Error('Imagem grande demais para renderização direta; reduza a resolução');
+    const spp=image.getSamplesPerPixel();
+    if (![1,3,4].includes(spp)) throw new Error('Canais TIFF não suportados');
+    const ras=await image.readRasters({interleave:true});
+    const canvas=document.createElement('canvas'); canvas.width=width;canvas.height=height;
+    const ctx=canvas.getContext('2d'),data=ctx.createImageData(width,height);
+    for(let i=0;i<width*height;i++){
+      const j=i*spp,k=i*4;
+      data.data[k]=ras[j];data.data[k+1]=spp===1?ras[j]:ras[j+1];
+      data.data[k+2]=spp===1?ras[j]:ras[j+2];data.data[k+3]=spp===4?ras[j+3]:255;
+    }
+    ctx.putImageData(data,0,0);
+    const layer=L.imageOverlay(canvas.toDataURL('image/png'),b,{opacity:0.8}).addTo(map);
+    if(typeof charts!=='undefined'){
+      charts.push({name:file.name,layer,b,editable:true});
+      if(typeof renderCharts==='function')renderCharts();
+    }
+    putBounds(b);map.fitBounds(b);
+    report(`GeoTIFF ${file.name}: imagem exibida. Conferir georreferenciamento com carta oficial.`);
+  }
+  oldInput.addEventListener('change', async e => {
+    for(const file of Array.from(e.target.files)){
+      try{
+        const ext=file.name.split('.').pop().toLowerCase();
+        if(ext==='kap')readKAP(await file.arrayBuffer(),file.name);
+        else if(ext==='tif'||ext==='tiff')await readTiff(file);
+        else if(['png','jpg','jpeg'].includes(ext)){
+          const ids=['chart-south','chart-west','chart-north','chart-east'];
+          const v=ids.map(id=>{const el=document.getElementById(id);return el.value.trim()===''?NaN:Number(el.value);});
+          const b=[[v[0],v[1]],[v[2],v[3]]];
+          if(!boundsOK(b))throw new Error('Informe limites válidos para a imagem');
+          const url=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(Error('Leitura falhou'));r.readAsDataURL(file);});
+          const layer=L.imageOverlay(url,b,{opacity:0.8}).addTo(map);
+          if(typeof charts!=='undefined'){charts.push({name:file.name,layer,b,editable:true});if(typeof renderCharts==='function')renderCharts();}
+          map.fitBounds(b);report('Imagem posicionada manualmente; verificar pontos de controle.');
+        } else throw new Error('Formato não suportado');
+      }catch(err){report(`Erro em ${file.name}: ${err.message}`);}
+    }
+    e.target.value='';
+  });
+})();
