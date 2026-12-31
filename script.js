@@ -235,4 +235,75 @@ $('close-cert').onclick=()=>$('cert-modal').hidden=true;$('print-btn').onclick=(
   e.target.value='';
  });
 })();
+/* MODULO DE VALIDACAO KAP v1.0
+ * Adicione ao FINAL do script.js, apos o decodificador KAP.
+ * Analisa pontos REF usando Mercator e calcula erro interno em pixels.
+ * IMPORTANTE: validacao interna NAO equivale a verificacao independente
+ * de acuracia da carta, atualizacao, datum ou aptidao para navegar.
+ */
+(() => {
+ 'use strict';
+ const picker=document.getElementById('chart-upload');
+ if(!picker)return;
+ const panel=document.createElement('section');
+ panel.id='kap-validation-panel';
+ panel.innerHTML='<h2>Validação interna de georreferenciamento KAP</h2><p id="kap-validation-status" role="status">Importe uma carta KAP para calcular os resíduos dos pontos REF.</p><div id="kap-validation-details"></div>';
+ picker.closest('section')?.append(panel);
+ const status=document.getElementById('kap-validation-status');
+ const details=document.getElementById('kap-validation-details');
+ const rad=Math.PI/180;
+ const mercator=lat=>Math.log(Math.tan(Math.PI/4+lat*rad/2));
+ function fit(rows,axis){
+  // Ajuste linear do pixel a coordenada Mercator usando todos os pontos REF.
+  const n=rows.length;
+  const sx=rows.reduce((a,r)=>a+r[axis],0),sy=rows.reduce((a,r)=>a+r.pixel,0);
+  const mx=sx/n,my=sy/n;
+  let xx=0,xy=0;
+  for(const r of rows){xx+=(r[axis]-mx)**2;xy+=(r[axis]-mx)*(r.pixel-my);}
+  if(xx<1e-18)throw Error('Pontos de referência sem variação suficiente');
+  const slope=xy/xx,intercept=my-slope*mx;
+  return {slope,intercept,predict:v=>intercept+slope*v};
+ }
+ function analyze(buffer,name){
+  const bytes=new Uint8Array(buffer),end=bytes.indexOf(26);
+  if(end<0)throw Error('Cabeçalho KAP inválido');
+  const head=new TextDecoder('latin1').decode(bytes.subarray(0,end));
+  const projection=head.match(/\bPR\s*=\s*([^,\r\n]+)/i)?.[1]?.trim();
+  const datum=head.match(/\bGD\s*=\s*([^,\r\n]+)/i)?.[1]?.trim();
+  const ra=head.match(/\bRA\s*=\s*(\d+)\s*,\s*(\d+)/i);
+  const points=[...head.matchAll(/^REF\s*\/\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/gm)].map(m=>({x:+m[1],y:+m[2],lat:+m[3],lon:+m[4]}));
+  if(!ra||points.length<4)throw Error('Dimensões ou pontos REF insuficientes');
+  if(!/^mercator$/i.test(projection||''))throw Error(`Projeção ${projection||'não identificada'} não suportada neste validador`);
+  if(!/^WGS\s*84$/i.test(datum||''))throw Error(`Datum ${datum||'não identificado'}: validação bloqueada`);
+  const width=+ra[1],height=+ra[2];
+  if(points.some(p=>!Number.isFinite(p.x+p.y+p.lat+p.lon)||Math.abs(p.lat)>=85||Math.abs(p.lon)>180||p.x<0||p.x>width||p.y<0||p.y>height))throw Error('Pontos REF fora dos limites');
+  const xFit=fit(points.map(p=>({lon:p.lon,pixel:p.x})),'lon');
+  const yFit=fit(points.map(p=>({my:mercator(p.lat),pixel:p.y})),'my');
+  const residuals=points.map(p=>Math.hypot(p.x-xFit.predict(p.lon),p.y-yFit.predict(mercator(p.lat))));
+  const rms=Math.sqrt(residuals.reduce((a,r)=>a+r*r,0)/residuals.length);
+  const max=Math.max(...residuals);
+  // Limiares de qualidade interna ilustrativos, nao criterios hidrográficos.
+  const state=rms<=2&&max<=5?'CONSISTENTE INTERNAMENTE':'REVISAR GEOREFERENCIAMENTO';
+  return {name,projection,datum,width,height,n:points.length,rms,max,state};
+ }
+ // Captura apenas os arquivos selecionados, sem alterar o decodificador.
+ picker.addEventListener('change',async e=>{
+  const files=[...e.target.files].filter(f=>/\.kap$/i.test(f.name));
+  if(!files.length)return;
+  status.textContent='Calculando resíduos REF...';
+  const results=[];
+  for(const file of files){
+   try{results.push(analyze(await file.arrayBuffer(),file.name));}
+   catch(err){results.push({name:file.name,error:err.message});}
+  }
+  details.replaceChildren();
+  for(const r of results){
+   const box=document.createElement('div');box.style.cssText='padding:8px;margin:6px 0;background:#0f172a;border-left:4px solid '+(r.error||r.state!=='CONSISTENTE INTERNAMENTE'?'#ef4444':'#f59e0b');
+   box.textContent=r.error?`${r.name}: ${r.error}`:`${r.name} | ${r.n} REF | ${r.projection} / ${r.datum} | RMS ${r.rms.toFixed(3)} px | máximo ${r.max.toFixed(3)} px | ${r.state}`;
+   details.append(box);
+  }
+  status.textContent='Validação matemática interna concluída. A precisão real da carta e seu alinhamento no Leaflet NÃO estão certificados.';
+ },true);
+})();
+
 
