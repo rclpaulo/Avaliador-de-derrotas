@@ -134,3 +134,105 @@ $('close-cert').onclick=()=>$('cert-modal').hidden=true;$('print-btn').onclick=(
     e.target.value='';
   });
 })();
+/* BSB/KAP RLE decoder v1 - acrescente AO FINAL de script.js.
+ * Substitui apenas o listener de upload. Preserva auditoria existente.
+ * Visualizacao preliminar: alinhamento deve ser validado com REF/ENC oficial.
+ */
+(() => {
+ 'use strict';
+ const original=document.getElementById('chart-upload');
+ if(!original||typeof L==='undefined')return;
+ const picker=original.cloneNode(true);original.replaceWith(picker);
+ const status=document.getElementById('chart-status-msg');
+ const say=s=>{status.textContent=s;console.info('[BSB]',s);};
+ function boundsOK(b){return b.flat().every(Number.isFinite)&&b[0][0]>=-90&&b[1][0]<=90&&b[0][1]>=-180&&b[1][1]<=180&&b[0][0]<b[1][0]&&b[0][1]<b[1][1];}
+ function setBounds(b){['chart-south','chart-west','chart-north','chart-east'].forEach((id,i)=>{const el=document.getElementById(id);if(el)el.value=b.flat()[i].toFixed(6);});}
+ function register(name,layer,b,editable){layer.addTo(map);if(typeof charts!=='undefined'){charts.push({name,layer,b,editable});if(typeof renderCharts==='function')renderCharts();}map.fitBounds(b);}
+ function decodeKAP(buffer,name){
+  const bytes=new Uint8Array(buffer),end=bytes.indexOf(26);
+  if(end<0||end+3>=bytes.length||bytes[end+1]!==0)throw Error('Marcador de início do raster BSB não encontrado');
+  const header=new TextDecoder('latin1').decode(bytes.subarray(0,end));
+  const bsb=header.match(/^BSB\/[^\r\n]*/m)?.[0]||'';
+  const ra=bsb.match(/RA\s*=\s*(\d+)\s*,\s*(\d+)/i);
+  if(!ra)throw Error('Dimensões RA ausentes');
+  const width=+ra[1],height=+ra[2];
+  if(width<1||height<1||width*height>125000000)throw Error('Dimensões KAP não suportadas');
+  const depth=bytes[end+2];
+  if(depth<1||depth>7)throw Error(`Profundidade BSB inválida: ${depth}`);
+  const palette=new Array(1<<depth);
+  for(const match of header.matchAll(/^RGB\s*\/\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/gm)){
+   const idx=+match[1];if(idx<palette.length)palette[idx]=[+match[2],+match[3],+match[4]];
+  }
+  if(!palette.some(Boolean))throw Error('Paleta RGB ausente no cabeçalho');
+  const refs=[...header.matchAll(/^REF\s*\/\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/gm)]
+   .map(m=>({x:+m[1],y:+m[2],lat:+m[3],lon:+m[4]}));
+  if(refs.length<3)throw Error('Pontos REF insuficientes');
+  const lat=refs.map(r=>r.lat),lon=refs.map(r=>r.lon),b=[[Math.min(...lat),Math.min(...lon)],[Math.max(...lat),Math.max(...lon)]];
+  if(!boundsOK(b))throw Error('Limites REF inválidos');
+  // Escala a imagem durante a decodificação para limitar uso de memória.
+  const scale=Math.min(1,4096/Math.max(width,height));
+  const w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+  const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d',{alpha:false}),image=ctx.createImageData(w,h),data=image.data;
+  const colorShift=7-depth,mask=(1<<colorShift)-1;
+  let pos=end+3, decoded=0;
+  function variable(){let n=0,c,count=0;do{if(pos>=bytes.length)throw Error('Fim inesperado na numeração de linha');c=bytes[pos++];n=n*128+(c&127);if(++count>6)throw Error('Número de linha inválido');}while(c&128);return n;}
+  for(let row=0;row<height;row++){
+   const line=variable();if(line!==row+1)throw Error(`Linha BSB fora de sequência: esperado ${row+1}, recebido ${line}`);
+   const targetY=Math.floor(row*scale);let x=0,steps=0;
+   while(true){
+    if(pos>=bytes.length)throw Error(`Raster incompleto na linha ${row+1}`);
+    let c=bytes[pos++];if(c===0)break;
+    const idx=(c&127)>>colorShift;let run=c&mask;
+    let ext=0;
+    while(c&128){if(pos>=bytes.length)throw Error('Run-length incompleto');c=bytes[pos++];run=run*128+(c&127);if(++ext>5)throw Error('Run-length excessivo');}
+    run++;
+    if(x+run>width)throw Error(`Linha ${row+1}: largura excedida (${x+run}/${width})`);
+    const rgb=palette[idx];if(!rgb)throw Error(`Cor ${idx} não definida na paleta`);
+    if(targetY<h && (row===0||Math.floor((row-1)*scale)!==targetY)){
+      const a=Math.max(0,Math.ceil(x*scale)),z=Math.min(w,Math.ceil((x+run)*scale));
+      for(let xx=a;xx<z;xx++){const k=(targetY*w+xx)*4;data[k]=rgb[0];data[k+1]=rgb[1];data[k+2]=rgb[2];data[k+3]=255;}
+    }
+    x+=run;if(++steps>width+100)throw Error('RLE inválido');
+   }
+   if(x!==width)throw Error(`Linha ${row+1}: ${x} pixels, esperado ${width}`);
+   decoded++;
+  }
+  ctx.putImageData(image,0,0);
+  return {canvas,b,refs:refs.length,width,height,decoded,depth};
+ }
+ picker.addEventListener('change',async e=>{
+  for(const file of Array.from(e.target.files)){
+   try{
+    const ext=file.name.split('.').pop().toLowerCase();
+    if(ext==='kap'){
+     say(`Decodificando ${file.name}...`);
+     const decoded=decodeKAP(await file.arrayBuffer(),file.name);
+     const layer=L.imageOverlay(decoded.canvas.toDataURL('image/png'),decoded.b,{opacity:Number(document.getElementById('chart-opacity')?.value)||0.8});
+     register(file.name,layer,decoded.b,true);setBounds(decoded.b);
+     say(`KAP ${file.name}: raster decodificado (${decoded.width}x${decoded.height}, ${decoded.depth} bits, ${decoded.refs} REF). Visualização preliminar: verificar alinhamento, projeção Mercator, edição e datum antes de qualquer uso náutico.`);
+    }else if(ext==='tif'||ext==='tiff'){
+     const t=await GeoTIFF.fromArrayBuffer(await file.arrayBuffer()),im=await t.getImage(),g=im.getGeoKeys();
+     const projected=Number(g.ProjectedCSTypeGeoKey);
+     if(projected===32767){say(`GeoTIFF ${file.name}: Mercator personalizado. Não posicionado sem reprojeção e validação.`);continue;}
+     if(projected){say(`GeoTIFF ${file.name}: EPSG projetado ${projected}; reprojeção necessária.`);continue;}
+     const bb=im.getBoundingBox(),b=[[bb[1],bb[0]],[bb[3],bb[2]]];
+     if(Number(g.GeographicTypeGeoKey)!==4326||!boundsOK(b))throw Error('GeoTIFF não está em graus WGS84 válidos');
+     const width=im.getWidth(),height=im.getHeight();if(width*height>12000000)throw Error('GeoTIFF muito grande para renderização direta');
+     const spp=im.getSamplesPerPixel();if(![1,3,4].includes(spp))throw Error('Canais TIFF não suportados');
+     const ras=await im.readRasters({interleave:true}),canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;
+     const ctx=canvas.getContext('2d'),image=ctx.createImageData(width,height);
+     for(let i=0;i<width*height;i++){const k=i*4,j=i*spp;image.data[k]=ras[j];image.data[k+1]=spp===1?ras[j]:ras[j+1];image.data[k+2]=spp===1?ras[j]:ras[j+2];image.data[k+3]=255;}
+     ctx.putImageData(image,0,0);register(file.name,L.imageOverlay(canvas.toDataURL('image/png'),b,{opacity:0.8}),b,true);setBounds(b);say('GeoTIFF exibido: confirmar georreferenciamento.');
+    }else if(['png','jpg','jpeg'].includes(ext)){
+     const ids=['chart-south','chart-west','chart-north','chart-east'],v=ids.map(id=>{const el=document.getElementById(id);return el?.value.trim()?Number(el.value):NaN;});
+     const b=[[v[0],v[1]],[v[2],v[3]]];if(!boundsOK(b))throw Error('Preencha limites válidos antes de importar imagem');
+     const url=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(Error('Falha ao ler imagem'));r.readAsDataURL(file);});
+     register(file.name,L.imageOverlay(url,b,{opacity:0.8}),b,true);say('Imagem exibida com limites manuais; não calibrada automaticamente.');
+    }else throw Error('Formato não suportado');
+   }catch(err){say(`Erro em ${file.name}: ${err.message}`);}
+  }
+  e.target.value='';
+ });
+})();
+
