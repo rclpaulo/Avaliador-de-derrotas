@@ -327,5 +327,67 @@ $('close-cert').onclick=()=>$('cert-modal').hidden=true;$('print-btn').onclick=(
  function apply(fileName,transform,previousCount){let tries=0;const timer=setInterval(()=>{tries++;const found=charts.slice(previousCount).find(c=>c.name===fileName&&typeof c.layer?.setBounds==='function');if(found){clearInterval(timer);if(transform.rms>2||transform.max>5){info.textContent=`${fileName}: REF inconsistentes (RMS ${transform.rms.toFixed(3)} px, máximo ${transform.max.toFixed(3)} px). Ajuste bloqueado.`;return;}found.layer.setBounds(transform.b);found.b=transform.b;if('bounds'in found)found.bounds=transform.b;map.fitBounds(transform.b);info.textContent=`${fileName}: limites da imagem calculados por ${transform.points} REF. RMS ${transform.rms.toFixed(3)} px, máximo ${transform.max.toFixed(3)} px. Alinhamento visual preliminar, não certificado.`;if(typeof renderCharts==='function')renderCharts();}else if(tries>=80){clearInterval(timer);info.textContent=`${fileName}: não foi possível localizar a imagem decodificada. Confira o erro do carregador KAP.`;}},250);}
  picker.addEventListener('change',e=>{const files=[...e.target.files].filter(f=>/\.kap$/i.test(f.name));const before=charts.length;files.forEach(async f=>{try{const transform=extract(await f.arrayBuffer());apply(f.name,transform,before);}catch(err){info.textContent=`${f.name}: ajuste REF não aplicado: ${err.message}`;}});},true);
 })();
+/* GESTAO DE CARTAS E COBERTURA POR PERNADA v1.0
+ * Cole no FINAL de script.js, apos todos os modulos anteriores.
+ * Nao utiliza cartas raster para inferir profundidades ou aprovar rotas.
+ */
+(() => {
+ 'use strict';
+ if(typeof map==='undefined'||typeof charts==='undefined')return;
+ const $=id=>document.getElementById(id);
+ const section=$('chart-upload')?.closest('section');if(!section)return;
+ const box=document.createElement('div');box.id='chart-manager';
+ box.style.cssText='margin-top:12px;padding:10px;background:#0f172a;border:1px solid #64748b;border-radius:6px';
+ const title=document.createElement('h3');title.textContent='Gerenciador de cartas e cobertura';box.append(title);
+ const hint=document.createElement('p');hint.textContent='Cobertura geométrica preliminar; não confirma atualização, escala adequada ou segurança náutica.';box.append(hint);
+ const list=document.createElement('div'),coverage=document.createElement('div');box.append(list,coverage);section.append(box);
+ const getBounds=c=>{try{const b=c.layer?.getBounds?.()||c.b||c.bounds;if(!b)return null;const sw=Array.isArray(b)?b[0]:[b.getSouth(),b.getWest()],ne=Array.isArray(b)?b[1]:[b.getNorth(),b.getEast()];const south=Array.isArray(sw)?+sw[0]:sw.lat,west=Array.isArray(sw)?+sw[1]:sw.lng,north=Array.isArray(ne)?+ne[0]:ne.lat,east=Array.isArray(ne)?+ne[1]:ne.lng;return [south,west,north,east].every(Number.isFinite)?{south,west,north,east}:null;}catch{return null;}};
+ function renderManager(){list.replaceChildren();const seen=new Map();charts.forEach((c,i)=>{const name=c.name||`Carta ${i+1}`,key=name.toLowerCase();seen.set(key,(seen.get(key)||0)+1);const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:5px 0;border-bottom:1px solid #334155';const cb=document.createElement('input');cb.type='checkbox';cb.checked=map.hasLayer(c.layer);cb.style.width='auto';cb.setAttribute('aria-label',`Exibir ${name}`);cb.onchange=()=>{if(cb.checked)c.layer.addTo(map);else map.removeLayer(c.layer);};const label=document.createElement('span');label.textContent=name;label.style.flex='1 1 140px';const focus=document.createElement('button');focus.type='button';focus.textContent='Focar';focus.onclick=()=>{const b=getBounds(c);if(b)map.fitBounds([[b.south,b.west],[b.north,b.east]]);};const remove=document.createElement('button');remove.type='button';remove.textContent='Remover';remove.onclick=()=>{map.removeLayer(c.layer);charts.splice(i,1);if(typeof renderCharts==='function')renderCharts();renderManager();};row.append(cb,label,focus,remove);list.append(row);});const duplicates=[...seen.entries()].filter(([,n])=>n>1);if(duplicates.length){const p=document.createElement('p');p.style.color='#fbbf24';p.textContent='Duplicatas detectadas: '+duplicates.map(([name,n])=>`${name} (${n}x)`).join(', ')+'. Remova as repetidas manualmente.';list.prepend(p);}}
+ function parseRoute(){const raw=$('waypoints-input')?.value||'';return raw.split(/\r?\n/).filter(s=>s.trim()).map(s=>{const p=s.split(',').map(x=>x.trim());const lat=Number(p[1]),lon=Number(p[2]);if(p.length!==3||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)throw Error('Waypoint inválido');return {name:p[0],lat,lon};});}
+ function legCovered(a,b,rect){
+  // Amostragem de 101 pontos em coordenadas geográficas ao longo da linha;
+  // adequada somente para indicar cobertura aproximada da pernada.
+  for(let k=0;k<=100;k++){const t=k/100,lat=a.lat+(b.lat-a.lat)*t,lon=a.lon+(b.lon-a.lon)*t;if(lat<rect.south||lat>rect.north||lon<rect.west||lon>rect.east)return false;}return true;
+ }
+ function reportCoverage(){coverage.replaceChildren();const h=document.createElement('h4');h.textContent='Cobertura das pernadas';coverage.append(h);let pts;try{pts=parseRoute();if(pts.length<2)throw Error('Insira pelo menos dois waypoints');}catch(e){coverage.append(document.createTextNode(e.message));return;}
+  for(let i=0;i<pts.length-1;i++){const names=charts.filter(c=>{const b=getBounds(c);return b&&legCovered(pts[i],pts[i+1],b);}).map(c=>c.name);const row=document.createElement('p');row.textContent=`Pernada ${i+1} (${pts[i].name} → ${pts[i+1].name}): ${names.length?names.join(', '):'SEM COBERTURA COMPLETA nas cartas carregadas'}`;row.style.color=names.length?'#93c5fd':'#fca5a5';coverage.append(row);}
+  const note=document.createElement('p');note.textContent='A cobertura é estimada por limites retangulares. Não representa área útil da carta, precisão de posicionamento ou profundidade disponível.';coverage.append(note);
+ }
+ const refresh=document.createElement('button');refresh.type='button';refresh.textContent='Atualizar cartas e cobertura';refresh.onclick=()=>{renderManager();reportCoverage();};box.insertBefore(refresh,list);
+ // Atualiza apos imports/remocoes sem interferir nos listeners do decodificador.
+ setInterval(()=>{if(list.children.length!==charts.length){renderManager();reportCoverage();}},3000);
+ renderManager();reportCoverage();
+})();
 
+/* AUDITORIA ESPACIAL PRELIMINAR v1.0
+ * Cole no FINAL do script.js, depois do gerenciador de cartas.
+ * Analisa cobertura de cartas e GeoJSON de áreas restritas fornecido pelo usuário.
+ * Não inventa avisos oficiais nem aprova navegação.
+ */
+(() => {
+ 'use strict';
+ if(typeof map==='undefined'||typeof turf==='undefined'||typeof charts==='undefined')return;
+ const $=id=>document.getElementById(id);
+ const sidebar=$('waypoints-input')?.closest('section');if(!sidebar)return;
+ const panel=document.createElement('section');panel.id='spatial-audit';
+ const heading=document.createElement('h2');heading.textContent='6. Auditoria espacial preliminar';panel.append(heading);
+ const intro=document.createElement('p');intro.textContent='Importe polígonos GeoJSON de restrições previamente verificadas. A origem, vigência e precisão dos polígonos são responsabilidade de quem os fornece.';panel.append(intro);
+ const label=document.createElement('label');label.textContent='Arquivo GeoJSON (Polygon / MultiPolygon)';
+ const input=document.createElement('input');input.type='file';input.accept='.geojson,.json,application/geo+json';label.append(input);panel.append(label);
+ const sourceLabel=document.createElement('label');sourceLabel.textContent='Fonte e data de verificação das restrições';
+ const source=document.createElement('input');source.placeholder='Ex.: publicação oficial, número e data';sourceLabel.append(source);panel.append(sourceLabel);
+ const run=document.createElement('button');run.type='button';run.textContent='Analisar interseções por pernada';panel.append(run);
+ const clear=document.createElement('button');clear.type='button';clear.textContent='Limpar restrições';panel.append(clear);
+ const summary=document.createElement('div');summary.setAttribute('role','status');panel.append(summary);
+ sidebar.after(panel);
+ let restrictions=[],layer=L.layerGroup().addTo(map);
+ const parseWaypoints=()=>($('waypoints-input')?.value||'').split(/\r?\n/).filter(s=>s.trim()).map((s,i)=>{const p=s.split(',').map(x=>x.trim()),lat=Number(p[1]),lon=Number(p[2]);if(p.length!==3||!p[0]||!p[1]||!p[2]||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)throw Error(`Waypoint inválido na linha ${i+1}`);return {name:p[0],lat,lon};});
+ const getBounds=c=>{try{const b=c.layer?.getBounds?.()||c.b||c.bounds;if(!b)return null;if(Array.isArray(b))return {s:+b[0][0],w:+b[0][1],n:+b[1][0],e:+b[1][1]};return {s:b.getSouth(),w:b.getWest(),n:b.getNorth(),e:b.getEast()};}catch{return null;}};
+ function covers(a,b,r){for(let i=0;i<=100;i++){const t=i/100,lat=a.lat+(b.lat-a.lat)*t,lon=a.lon+(b.lon-a.lon)*t;if(lat<r.s||lat>r.n||lon<r.w||lon>r.e)return false;}return true;}
+ input.onchange=async()=>{const f=input.files[0];if(!f)return;try{const obj=JSON.parse(await f.text());const features=obj.type==='FeatureCollection'?obj.features:obj.type==='Feature'?[obj]:[{type:'Feature',properties:{},geometry:obj}];if(!features.length||features.length>500)throw Error('Quantidade de feições inválida');const accepted=[];for(const feature of features){if(!['Polygon','MultiPolygon'].includes(feature.geometry?.type))throw Error('Apenas Polygon e MultiPolygon são aceitos');const geom=feature.geometry;const coords=geom.type==='Polygon'?[geom.coordinates]:geom.coordinates;for(const poly of coords){for(const ring of poly){if(ring.length<4||ring.length>50000)throw Error('Anel inválido ou excessivo');for(const p of ring){if(!Array.isArray(p)||p.length<2||!Number.isFinite(p[0])||!Number.isFinite(p[1])||Math.abs(p[0])>180||Math.abs(p[1])>90)throw Error('Coordenada GeoJSON inválida');}}}accepted.push(feature);}
+ restrictions=accepted;layer.clearLayers();L.geoJSON({type:'FeatureCollection',features:restrictions},{style:{color:'#ef4444',weight:2,fillOpacity:0.14}}).addTo(layer);summary.textContent=`${restrictions.length} área(s) importada(s). A procedência e vigência ainda não foram verificadas automaticamente.`;}catch(err){summary.textContent='Erro no GeoJSON: '+err.message;}input.value='';};
+ clear.onclick=()=>{restrictions=[];layer.clearLayers();summary.textContent='Restrições removidas.';};
+ run.onclick=()=>{summary.replaceChildren();try{const wp=parseWaypoints();if(wp.length<2)throw Error('Insira pelo menos dois waypoints');const src=source.value.trim();const title=document.createElement('p');title.textContent=`Análise de ${wp.length-1} pernada(s). Fonte das restrições: ${src||'NÃO INFORMADA'}.`;summary.append(title);for(let i=0;i<wp.length-1;i++){const a=wp[i],b=wp[i+1],line=turf.lineString([[a.lon,a.lat],[b.lon,b.lat]]);const hits=[];restrictions.forEach((f,j)=>{try{if(turf.booleanIntersects(line,f))hits.push(String(f.properties?.name||f.properties?.id||`Área ${j+1}`));}catch{hits.push(`Geometria ${j+1} não avaliável`);}});const covered=charts.filter(c=>{const rect=getBounds(c);return rect&&covers(a,b,rect);}).map(c=>c.name);const card=document.createElement('div');card.style.cssText='background:#0f172a;padding:9px;margin:7px 0;border-left:4px solid '+(hits.length?'#ef4444':'#f59e0b');const line1=document.createElement('strong');line1.textContent=`Pernada ${i+1}: ${a.name} → ${b.name}`;const detail=document.createElement('p');detail.textContent=`Cartas com cobertura retangular completa: ${covered.join(', ')||'Nenhuma'}. Interseções com polígonos importados: ${hits.join(', ')||'Nenhuma detectada'}.`;const action=document.createElement('p');action.textContent=hits.length?'Ação: revisar restrições e replanejar a pernada após confirmação oficial.':'Pendente: conferir cartas oficiais atualizadas, avisos, profundidades, marés, correntes e tráfego.';card.append(line1,detail,action);summary.append(card);}}
+ catch(err){summary.textContent='Não foi possível analisar: '+err.message;}};
+})();
 
