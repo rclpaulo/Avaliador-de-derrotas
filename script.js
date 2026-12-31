@@ -305,5 +305,27 @@ $('close-cert').onclick=()=>$('cert-modal').hidden=true;$('print-btn').onclick=(
   status.textContent='Validação matemática interna concluída. A precisão real da carta e seu alinhamento no Leaflet NÃO estão certificados.';
  },true);
 })();
+/* AJUSTE KAP POR REF v1.0
+ * Adicionar ao FINAL de script.js, apos decodificador e validador.
+ * Usa regressao REF x longitude e REF y Mercator para calcular limites
+ * da IMAGEM INTEIRA, em vez de usar min/max das coordenadas REF.
+ * A imagem continua preliminar: nao certifica precisao hidrografica.
+ */
+(() => {
+ 'use strict';
+ const picker=document.getElementById('chart-upload');
+ if(!picker||typeof map==='undefined'||typeof charts==='undefined')return;
+ const rad=Math.PI/180;
+ const merc=lat=>Math.log(Math.tan(Math.PI/4+lat*rad/2));
+ const inverse=y=>(2*Math.atan(Math.exp(y))-Math.PI/2)/rad;
+ const info=document.createElement('div');info.id='kap-align-info';info.setAttribute('role','status');
+ info.style.cssText='padding:9px;margin:8px 0;background:#102a43;color:#dbeafe;border-left:3px solid #38bdf8;font-size:12px;line-height:1.5';
+ info.textContent='Alinhamento REF: importe uma carta KAP para calcular os limites da imagem.';
+ picker.closest('section')?.append(info);
+ const fit=(rows,key,pixel)=>{const n=rows.length,mx=rows.reduce((a,r)=>a+r[key],0)/n,my=rows.reduce((a,r)=>a+r[pixel],0)/n;let cov=0,variance=0;for(const r of rows){cov+=(r[key]-mx)*(r[pixel]-my);variance+=(r[key]-mx)**2;}if(variance<1e-16)throw Error('Pontos REF insuficientemente distribuídos');const a=cov/variance,b=my-a*mx;if(!Number.isFinite(a)||Math.abs(a)<1e-10)throw Error('Transformação degenerada');return {a,b};};
+ function extract(buffer){const bytes=new Uint8Array(buffer),end=bytes.indexOf(26);if(end<0)throw Error('Cabeçalho BSB ausente');const h=new TextDecoder('latin1').decode(bytes.subarray(0,end));const projection=h.match(/\bPR\s*=\s*([^,\r\n]+)/i)?.[1]?.trim(),datum=h.match(/\bGD\s*=\s*([^,\r\n]+)/i)?.[1]?.trim(),ra=h.match(/\bRA\s*=\s*(\d+)\s*,\s*(\d+)/i);if(!/^mercator$/i.test(projection||'')||!/^WGS\s*84$/i.test(datum||''))throw Error('Este ajuste exige KAP Mercator / WGS84');if(!ra)throw Error('RA ausente');const width=+ra[1],height=+ra[2];const points=[...h.matchAll(/^REF\s*\/\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/gm)].map(m=>({x:+m[1],y:+m[2],lat:+m[3],lon:+m[4]}));if(points.length<4||points.some(p=>Math.abs(p.lat)>80||Math.abs(p.lon)>180))throw Error('REF insuficientes ou inválidos');const xfit=fit(points,'lon','x'),rows=points.map(p=>({...p,ym:merc(p.lat)})),yfit=fit(rows,'ym','y');const lon0=(0-xfit.b)/xfit.a,lon1=(width-xfit.b)/xfit.a,lat0=inverse((0-yfit.b)/yfit.a),lat1=inverse((height-yfit.b)/yfit.a);const b=[[Math.min(lat0,lat1),Math.min(lon0,lon1)],[Math.max(lat0,lat1),Math.max(lon0,lon1)]];if(b.flat().some(x=>!Number.isFinite(x))||b[0][0]<-90||b[1][0]>90||b[0][1]<-180||b[1][1]>180)throw Error('Limites transformados inválidos');const residual=points.map(p=>Math.hypot(p.x-(xfit.a*p.lon+xfit.b),p.y-(yfit.a*merc(p.lat)+yfit.b)));const rms=Math.sqrt(residual.reduce((a,v)=>a+v*v,0)/residual.length),max=Math.max(...residual);return {b,rms,max,points:points.length};}
+ function apply(fileName,transform,previousCount){let tries=0;const timer=setInterval(()=>{tries++;const found=charts.slice(previousCount).find(c=>c.name===fileName&&typeof c.layer?.setBounds==='function');if(found){clearInterval(timer);if(transform.rms>2||transform.max>5){info.textContent=`${fileName}: REF inconsistentes (RMS ${transform.rms.toFixed(3)} px, máximo ${transform.max.toFixed(3)} px). Ajuste bloqueado.`;return;}found.layer.setBounds(transform.b);found.b=transform.b;if('bounds'in found)found.bounds=transform.b;map.fitBounds(transform.b);info.textContent=`${fileName}: limites da imagem calculados por ${transform.points} REF. RMS ${transform.rms.toFixed(3)} px, máximo ${transform.max.toFixed(3)} px. Alinhamento visual preliminar, não certificado.`;if(typeof renderCharts==='function')renderCharts();}else if(tries>=80){clearInterval(timer);info.textContent=`${fileName}: não foi possível localizar a imagem decodificada. Confira o erro do carregador KAP.`;}},250);}
+ picker.addEventListener('change',e=>{const files=[...e.target.files].filter(f=>/\.kap$/i.test(f.name));const before=charts.length;files.forEach(async f=>{try{const transform=extract(await f.arrayBuffer());apply(f.name,transform,before);}catch(err){info.textContent=`${f.name}: ajuste REF não aplicado: ${err.message}`;}});},true);
+})();
 
 
